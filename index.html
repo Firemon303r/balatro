@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Balatro (Unofficial Web Port)</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%; margin: 0; padding: 0;
+    background: #10191c; overflow: hidden; overscroll-behavior: none;
+    -webkit-user-select: none; user-select: none; touch-action: none;
+  }
+  #stage { position: fixed; inset: 0; background: #10191c; overflow: hidden; }
+  #canvas {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    display: none; background: #10191c; border: none; padding: 0; margin: 0;
+    outline: none; cursor: default;
+  }
+  #boot {
+    position: absolute; inset: 0; z-index: 10; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 18px; color: #f6f2e7;
+    background:
+      radial-gradient(ellipse at 50% 42%, rgba(46, 132, 190, .28), transparent 55%),
+      radial-gradient(ellipse at 50% 60%, rgba(230, 76, 64, .20), transparent 60%),
+      #10191c;
+    font-family: "Courier New", Courier, monospace; text-align: center; padding: 24px;
+    transition: opacity .35s ease;
+  }
+  #boot.hidden { opacity: 0; pointer-events: none; }
+  #boot h1 {
+    margin: 0; font-family: Georgia, "Times New Roman", serif; font-weight: 900;
+    font-size: clamp(42px, 9vw, 96px); letter-spacing: .08em; line-height: 1;
+    color: #f8f4e8; text-shadow: 0 4px 0 #0a1113, 5px 5px 0 #e8554e, -3px -2px 0 #3fa4e0;
+    transform: rotate(-1.5deg);
+  }
+  #boot .sub { font-size: clamp(12px, 1.8vw, 16px); letter-spacing: .26em; text-transform: uppercase; color: #8fb6c4; }
+  #boot .bar { width: min(420px, 74vw); height: 16px; border: 3px solid #e8e2d2; border-radius: 6px; padding: 2px; background: #0a1113; }
+  #boot .fill { height: 100%; width: 4%; border-radius: 2px; background: linear-gradient(90deg, #3fa4e0, #8ed6f2); transition: width .35s ease; }
+  #boot .fill.indeterminate { width: 35%; animation: slide 1.1s ease-in-out infinite alternate; }
+  #boot .msg { min-height: 1.4em; font-size: 14px; color: #d9e4e7; max-width: 82vw; }
+  #boot .tip { font-size: 12px; color: #78929c; max-width: 82vw; line-height: 1.6; }
+  #boot.error .fill { background: #e8554e; width: 100% !important; animation: none; }
+  #boot.error .msg { color: #ffb3ad; }
+  @keyframes slide { from { transform: translateX(0); } to { transform: translateX(185%); } }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="canvas" tabindex="-1"></canvas>
+  <div id="boot">
+    <h1>BALATRO</h1>
+    <div class="sub">Unofficial Web Port</div>
+    <div class="bar"><div class="fill" id="boot-fill"></div></div>
+    <div class="msg" id="boot-msg">Downloading game data...</div>
+    <div class="tip">Downloads about 27 MB the first time. It runs fully in your browser. Saves stay in this browser.</div>
+  </div>
+</div>
+<script>
+(function () {
+  'use strict';
+
+  var VIEW_W = 1280;
+  var VIEW_H = 720;
+  var GAME_FILE = 'balatro.love';
+  var BASE = './';
+  var canvas = document.getElementById('canvas');
+  var bootEl = document.getElementById('boot');
+  var fillEl = document.getElementById('boot-fill');
+  var msgEl = document.getElementById('boot-msg');
+
+  function setBoot(message, fraction) {
+    if (msgEl) msgEl.textContent = message;
+    if (!fillEl) return;
+    if (fraction < 0) {
+      bootEl.className = 'error';
+      fillEl.className = 'fill';
+      fillEl.style.width = '100%';
+    } else if (fraction == null) {
+      fillEl.className = 'fill indeterminate';
+      fillEl.style.width = '';
+    } else {
+      fillEl.className = 'fill';
+      fillEl.style.width = Math.max(4, Math.round(fraction * 100)) + '%';
+    }
+  }
+
+  // Keep the 16:9 canvas centered and undistorted inside any window.
+  function fitCanvas() {
+    var scale = Math.min(window.innerWidth / VIEW_W, window.innerHeight / VIEW_H);
+    if (!isFinite(scale) || scale <= 0) scale = 1;
+    canvas.style.width = Math.max(1, Math.floor(VIEW_W * scale)) + 'px';
+    canvas.style.height = Math.max(1, Math.floor(VIEW_H * scale)) + 'px';
+  }
+  fitCanvas();
+  window.addEventListener('resize', fitCanvas);
+  window.addEventListener('orientationchange', function () { setTimeout(fitCanvas, 50); });
+
+  // Flush the virtual save files to IndexedDB after each save request.
+  window.__balatroSync = (function () {
+    var syncing = false, again = false;
+    return function () {
+      var M = window.Module;
+      if (!M || !M.FS || !M.FS.syncfs) return;
+      if (syncing) { again = true; return; }
+      syncing = true;
+      try {
+        M.FS.syncfs(false, function (err) {
+          syncing = false;
+          if (err) console.warn('[balatro-web] save sync failed:', err);
+          if (again) { again = false; window.__balatroSync(); }
+        });
+      } catch (e) {
+        syncing = false;
+        console.warn('[balatro-web] save sync failed:', e);
+      }
+    };
+  })();
+  window.addEventListener('pagehide', function () {
+    if (window.__balatroSync) window.__balatroSync();
+  });
+
+  // Download one file from the CDN and report progress.
+  async function getBytes(path, onProgress) {
+    var res = await fetch(BASE + path);
+    if (!res.ok) throw new Error('Download failed (' + res.status + ') for ' + path);
+    var total = parseInt(res.headers.get('Content-Length') || '0', 10);
+    if (!res.body || !res.body.getReader) {
+      var buf = new Uint8Array(await res.arrayBuffer());
+      if (onProgress) onProgress(1);
+      return buf;
+    }
+    var reader = res.body.getReader(), parts = [], got = 0;
+    for (;;) {
+      var r = await reader.read();
+      if (r.done) break;
+      parts.push(r.value);
+      got += r.value.length;
+      if (onProgress) onProgress(total ? got / total : 0);
+    }
+    var out = new Uint8Array(got), off = 0;
+    for (var i = 0; i < parts.length; i++) { out.set(parts[i], off); off += parts[i].length; }
+    return out;
+  }
+
+  // Download a file that is split into numbered parts (name.count gives the part count).
+  async function getChunked(name, onProgress) {
+    var res = await fetch(BASE + name + '.count');
+    if (!res.ok) throw new Error('Download failed (' + res.status + ') for ' + name + '.count');
+    var count = parseInt((await res.text()).trim(), 10);
+    if (!(count > 0)) throw new Error('Bad part count for ' + name);
+    var parts = [], total = 0;
+    for (var i = 0; i < count; i++) {
+      var p = await getBytes(name + (i < 10 ? '0' + i : '' + i), (function (idx) {
+        return function (f) { if (onProgress) onProgress((idx + f) / count); };
+      })(i));
+      parts.push(p);
+      total += p.length;
+    }
+    var out = new Uint8Array(total), off = 0;
+    for (var j = 0; j < parts.length; j++) { out.set(parts[j], off); off += parts[j].length; }
+    return out;
+  }
+
+  function loadScript(url) {
+    return new Promise(function (resolve, reject) {
+      var s = document.createElement('script');
+      s.src = url;
+      s.onload = function () { resolve(); };
+      s.onerror = function () { reject(new Error('Could not load ' + url)); };
+      document.head.appendChild(s);
+    });
+  }
+
+  // Give the browser one frame to paint the loading screen before heavy work.
+  function nextFrame() {
+    return new Promise(function (resolve) {
+      requestAnimationFrame(function () { setTimeout(resolve, 20); });
+    });
+  }
+
+  window.addEventListener('error', function (ev) {
+    if (window.__balatroBooted) return;
+    console.error('[balatro-web] boot error:', ev.message);
+    setBoot('Could not start the game: ' + (ev.message || 'unknown error'), -1);
+  });
+
+  async function start() {
+    try {
+      if (typeof WebAssembly !== 'object') throw new Error('This browser does not support WebAssembly.');
+      canvas.width = VIEW_W;
+      canvas.height = VIEW_H;
+
+      setBoot('Downloading game data...', 0.05);
+      await nextFrame();
+
+      var cache = {};
+      cache[GAME_FILE] = await getChunked(GAME_FILE, function (f) {
+        setBoot('Downloading game data...', 0.05 + 0.5 * f);
+      });
+      setBoot('Downloading the game engine...', 0.55);
+      await nextFrame();
+      cache['11.5/love.wasm'] = await getBytes('love.wasm', function (f) {
+        setBoot('Downloading the game engine...', 0.55 + 0.2 * f);
+      });
+      cache['lua/normalize1.lua'] = await getBytes('normalize1.lua');
+      cache['lua/normalize2.lua'] = await getBytes('normalize2.lua');
+
+      setBoot('Loading the game engine...', 0.78);
+      await nextFrame();
+      await loadScript(BASE + 'love.js');
+      if (typeof window.Love !== 'function') throw new Error('The LÖVE runtime did not load.');
+
+      setBoot('Starting the game...', 0.86);
+      await nextFrame();
+
+      window.Player = { version: '11.5', cache: false, uri: GAME_FILE, arg: [] };
+
+      var Module = window.Module = window.Module || {};
+      Module.INITIAL_MEMORY = 256 * 1024 * 1024;
+      Module.canvas = canvas;
+      Module.args = [GAME_FILE];
+      Module.cache = cache;
+      Module.warn = function (msg) { console.warn('[love]', msg); };
+
+      Module.prerun = function () {
+        Module.FS.mkdirTree('/usr/local/share/lua/5.1');
+        Module.FS.createDataFile('/', GAME_FILE, cache[GAME_FILE], true, true, true);
+        Module.FS.createDataFile('/usr/local/share/lua/5.1', 'normalize1.lua', cache['lua/normalize1.lua'], true, true, true);
+        Module.FS.createDataFile('/usr/local/share/lua/5.1', 'normalize2.lua', cache['lua/normalize2.lua'], true, true, true);
+      };
+
+      Module.postrun = function () {
+        window.__balatroBooted = true;
+        canvas.style.display = 'block';
+        fitCanvas();
+        bootEl.classList.add('hidden');
+        canvas.focus();
+        window.focus();
+        setTimeout(function () { if (bootEl && bootEl.parentNode) bootEl.parentNode.removeChild(bootEl); }, 500);
+      };
+
+      // Bridge used by LÖVE's JS helpers (clipboard, text input, save sync).
+      Module._open = window.open.bind(window);
+      window.open = function (url) {
+        if (typeof url === 'string' && url.indexOf('javascript:') === 0) {
+          try { window._output = (0, eval)(url.substring(11)); }
+          catch (e) { console.warn('[balatro-web] bridge error:', e); }
+          return null;
+        }
+        return Module._open(url);
+      };
+      window._output = null;
+      window.prompt = function () {
+        var value = window._output;
+        window._output = null;
+        return value;
+      };
+
+      // Block default browser actions that would disturb the game.
+      window.addEventListener('keydown', function (e) {
+        if ([37, 38, 39, 40, 32].indexOf(e.keyCode) >= 0) e.preventDefault();
+      }, { passive: false });
+      canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+      window.addEventListener('click', function () { window.focus(); });
+
+      window.Love(Module);
+    } catch (err) {
+      console.error('[balatro-web] startup failed:', err);
+      setBoot('Could not start the game: ' + (err && err.message ? err.message : String(err)), -1);
+    }
+  }
+
+  if (document.readyState === 'complete') start();
+  else window.addEventListener('load', start, { once: true });
+})();
+</script>
+</body>
+</html>
